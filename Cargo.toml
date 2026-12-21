@@ -11,3 +11,9 @@ keywords = ["filesystem"]
 categories = ["filesystem"]
 
 [dependencies]
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+rand = "0.10.4"
+zeroize = "1.9.2"
+hkdf = "0.13"
+sha2 = { version = "0.11", features = ["zeroize"] }

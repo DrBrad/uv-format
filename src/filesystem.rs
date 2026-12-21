@@ -1,7 +1,9 @@
-// UVFS v1: uncompressed, unencrypted, extent-based container.
+// UVFS v2: extent-based container with optional authenticated encryption.
 // No raw Rust struct layouts are persisted. All integers are little endian.
 
 use crate::header::{Header, HEADER_SIZE};
+use crate::encryption::{Crypto, EncryptionAlgorithm, RecordContext, WriteId, random_bytes, RECORD_SIZE};
+use zeroize::Zeroizing;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -11,15 +13,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::worker;
 
 pub const BLOCK_SIZE: usize = 4096;
+/// Physical size of an authenticated slot; BLOCK_SIZE remains the logical size.
+pub const ENCRYPTED_BLOCK_SIZE: usize = RECORD_SIZE;
+/// Superblock A starts after the header for both modes.
 pub const SUPERBLOCK_A_OFFSET: u64 = HEADER_SIZE as u64;
-pub const SUPERBLOCK_B_OFFSET: u64 = SUPERBLOCK_A_OFFSET + BLOCK_SIZE as u64;
-pub const DATA_OFFSET: u64 = SUPERBLOCK_B_OFFSET + BLOCK_SIZE as u64;
+/// Legacy encrypted-layout constant. Use superblock_b_offset_for for arbitrary modes.
+pub const SUPERBLOCK_B_OFFSET: u64 = SUPERBLOCK_A_OFFSET + ENCRYPTED_BLOCK_SIZE as u64;
+/// Legacy encrypted-layout constant. Use data_offset_for for arbitrary modes.
+pub const DATA_OFFSET: u64 = SUPERBLOCK_B_OFFSET + ENCRYPTED_BLOCK_SIZE as u64;
 const B: u64 = BLOCK_SIZE as u64;
 const NONE: u64 = u64::MAX;
 const PAGE_PAYLOAD: usize = BLOCK_SIZE - 24; // 16-byte header, 8-byte checksum
-const BITMAP_MAGIC: [u8; 4] = *b"MAP1";
-const INDEX_MAGIC: [u8; 4] = *b"IDX1";
-const SUPER_MAGIC: [u8; 4] = *b"SUP1";
+const BITMAP_MAGIC: [u8; 4] = *b"MAP2";
+const INDEX_MAGIC: [u8; 4] = *b"IDX2";
+const SUPER_MAGIC: [u8; 4] = *b"SUP2";
 
 fn invalid(s: &str) -> io::Error { io::Error::new(ErrorKind::InvalidData, s) }
 fn input(s: &str) -> io::Error { io::Error::new(ErrorKind::InvalidInput, s) }
@@ -31,9 +38,20 @@ fn to_usize(n: u64) -> io::Result<usize> {
 }
 fn div_up(n: u64, d: u64) -> u64 { n / d + if n % d != 0 { 1 } else { 0 } }
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
-pub fn block_offset(block: u64) -> io::Result<u64> {
-    block.checked_mul(B).and_then(|n| n.checked_add(DATA_OFFSET))
+pub const fn superblock_b_offset_for(algorithm: EncryptionAlgorithm) -> u64 {
+    SUPERBLOCK_A_OFFSET + algorithm.record_size() as u64
+}
+pub const fn data_offset_for(algorithm: EncryptionAlgorithm) -> u64 {
+    superblock_b_offset_for(algorithm) + algorithm.record_size() as u64
+}
+pub fn block_offset_for(block: u64, algorithm: EncryptionAlgorithm) -> io::Result<u64> {
+    block.checked_mul(algorithm.record_size() as u64)
+        .and_then(|n| n.checked_add(data_offset_for(algorithm)))
         .ok_or_else(|| input("Container offset overflow"))
+}
+/// Legacy helper for AES-256-GCM containers only.
+pub fn block_offset(block: u64) -> io::Result<u64> {
+    block_offset_for(block, EncryptionAlgorithm::Aes256Gcm)
 }
 fn u64_at(b: &[u8], n: usize) -> u64 { u64::from_le_bytes(b[n..n + 8].try_into().unwrap()) }
 fn put_u64(b: &mut [u8], n: usize, value: u64) { b[n..n + 8].copy_from_slice(&value.to_le_bytes()); }
@@ -53,12 +71,13 @@ fn verify(page: &[u8; BLOCK_SIZE]) -> bool {
 // seek_read/seek_write operations to avoid any cross-thread cursor races.
 struct Disk {
     file: File,
+    crypto: Crypto,
     #[cfg(windows)]
     cursor_lock: std::sync::Mutex<()>,
 }
 impl Disk {
-    fn new(file: File) -> Self {
-        Self { file, #[cfg(windows)] cursor_lock: std::sync::Mutex::new(()) }
+    fn new(file: File, crypto: Crypto) -> Self {
+        Self { file, crypto, #[cfg(windows)] cursor_lock: std::sync::Mutex::new(()) }
     }
     fn read_exact_at(&self, mut offset: u64, mut bytes: &mut [u8]) -> io::Result<()> {
         #[cfg(unix)] use std::os::unix::fs::FileExt;
@@ -98,13 +117,62 @@ impl Disk {
         }
         Ok(())
     }
-    fn read_block(&self, id: u64) -> io::Result<[u8; BLOCK_SIZE]> {
-        let mut bytes = [0; BLOCK_SIZE];
-        self.read_exact_at(block_offset(id)?, &mut bytes)?;
-        Ok(bytes)
+    fn algorithm(&self) -> EncryptionAlgorithm { self.crypto.algorithm() }
+    fn record_size(&self) -> usize { self.algorithm().record_size() }
+    fn block_offset(&self, id: u64) -> io::Result<u64> {
+        block_offset_for(id, self.algorithm())
     }
-    fn write_block(&self, id: u64, bytes: &[u8; BLOCK_SIZE]) -> io::Result<()> {
-        self.write_all_at(block_offset(id)?, bytes)
+    fn slot_b(&self) -> u64 { superblock_b_offset_for(self.algorithm()) }
+    fn data_offset(&self) -> u64 { data_offset_for(self.algorithm()) }
+    // Raw positional I/O is private. The selected mode determines how each
+    // logical block is serialized; encrypted records never use a plaintext fallback.
+    fn read_record(&self, offset: u64, context: RecordContext) -> io::Result<[u8; BLOCK_SIZE]> {
+        if !self.algorithm().is_encrypted() {
+            let mut plain = [0; BLOCK_SIZE];
+            self.read_exact_at(offset, &mut plain)?;
+            return Ok(plain);
+        }
+        let mut record = zero_buffer(self.record_size())?;
+        self.read_exact_at(offset, &mut record)?;
+        self.crypto.decrypt(offset, context, &record)
+    }
+    fn write_record(&self, offset: u64, context: RecordContext, bytes: &[u8; BLOCK_SIZE]) -> io::Result<()> {
+        if !self.algorithm().is_encrypted() {
+            return self.write_all_at(offset, bytes);
+        }
+        let record = self.crypto.encrypt(offset, context, bytes)?;
+        self.write_all_at(offset, &record)
+    }
+    fn read_block(&self, id: u64, context: RecordContext) -> io::Result<[u8; BLOCK_SIZE]> {
+        self.read_record(self.block_offset(id)?, context)
+    }
+    fn write_block(&self, id: u64, context: RecordContext, bytes: &[u8; BLOCK_SIZE]) -> io::Result<()> {
+        self.write_record(self.block_offset(id)?, context, bytes)
+    }
+    fn write_extent(&self, file: u64, e: &Extent, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() as u64 != e.block_count.checked_mul(B).ok_or_else(|| input("Extent length overflow"))? {
+            return Err(input("Invalid extent write length"));
+        }
+        if !self.algorithm().is_encrypted() {
+            return self.write_all_at(self.block_offset(e.physical_start)?, bytes);
+        }
+        const BATCH_BLOCKS: usize = 256;
+        let mut first = 0u64;
+        for batch in bytes.chunks(BATCH_BLOCKS * BLOCK_SIZE) {
+            let mut records = Vec::new();
+            records.try_reserve_exact((batch.len() / BLOCK_SIZE) * self.record_size())
+                .map_err(|_| other("Cannot allocate encrypted transfer buffer"))?;
+            for (i, chunk) in batch.chunks_exact(BLOCK_SIZE).enumerate() {
+                let i = first + i as u64;
+                let offset = self.block_offset(e.physical_start + i)?;
+                let record = self.crypto.encrypt(offset,
+                    data_context(file, e, e.logical_start + i), chunk.try_into().unwrap())?;
+                records.extend_from_slice(&record);
+            }
+            self.write_all_at(self.block_offset(e.physical_start + first)?, &records)?;
+            first += (batch.len() / BLOCK_SIZE) as u64;
+        }
+        Ok(())
     }
     fn sync(&self) -> io::Result<()> { self.file.sync_all() }
 }
@@ -118,11 +186,13 @@ pub struct SuperBlock {
     pub file_index_root: u64,
     pub next_file_id: u64,
     pub generation: u64,
+    /// Random authenticated identity in AES-GCM mode; zero in plaintext mode.
+    pub snapshot_id: [u8; 32],
 }
 impl SuperBlock {
     fn empty() -> Self {
         Self { block_size: BLOCK_SIZE as u32, total_blocks: 0, free_blocks: 0,
-            allocation_root: NONE, file_index_root: NONE, next_file_id: 1, generation: 0 }
+            allocation_root: NONE, file_index_root: NONE, next_file_id: 1, generation: 0, snapshot_id: [0; 32] }
     }
     pub fn to_bytes(&self) -> [u8; BLOCK_SIZE] {
         let mut b = [0; BLOCK_SIZE];
@@ -132,6 +202,7 @@ impl SuperBlock {
             self.file_index_root, self.next_file_id, self.generation].into_iter().enumerate() {
             put_u64(&mut b, 8 + n * 8, v);
         }
+        b[56..88].copy_from_slice(&self.snapshot_id);
         seal(&mut b);
         b
     }
@@ -140,7 +211,8 @@ impl SuperBlock {
         let sb = Self { block_size: u32::from_le_bytes(b[4..8].try_into().unwrap()),
             total_blocks: u64_at(b, 8), free_blocks: u64_at(b, 16),
             allocation_root: u64_at(b, 24), file_index_root: u64_at(b, 32),
-            next_file_id: u64_at(b, 40), generation: u64_at(b, 48) };
+            next_file_id: u64_at(b, 40), generation: u64_at(b, 48),
+            snapshot_id: b[56..88].try_into().unwrap() };
         if sb.block_size != BLOCK_SIZE as u32 || sb.generation == 0 ||
            sb.free_blocks > sb.total_blocks || sb.next_file_id == 0 ||
            sb.allocation_root >= sb.total_blocks || sb.file_index_root >= sb.total_blocks {
@@ -157,6 +229,8 @@ pub struct Extent {
     pub logical_start: u64,
     pub physical_start: u64,
     pub block_count: u64,
+    /// Random ID in AES-GCM mode (zero in plaintext mode), retained on splits.
+    pub write_id: [u8; 32],
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMetadata {
@@ -229,11 +303,12 @@ impl Bitmap {
 // A transaction's allocator excludes both committed generations. It finds
 // contiguous free spans; best fit first, then largest fragments, then growth.
 struct Allocator {
+    algorithm: EncryptionAlgorithm,
     total: u64,
     free: Vec<(u64, u64)>, // (physical start, block count)
 }
 impl Allocator {
-    fn new(current: &Bitmap, previous: Option<&Bitmap>) -> Self {
+    fn new(current: &Bitmap, previous: Option<&Bitmap>, algorithm: EncryptionAlgorithm) -> Self {
         let total = current.total.max(previous.map_or(0, |p| p.total));
         let mut free = Vec::new();
         let mut start = None;
@@ -250,10 +325,12 @@ impl Allocator {
             i += if uniform { (total - i).min(8) } else { 1 };
         }
         if let Some(s) = start { free.push((s, total - s)); }
-        Self { total, free }
+        Self { algorithm, total, free }
     }
     fn allocate(&mut self, mut count: u64, mut logical: u64) -> io::Result<Vec<Extent>> {
         let mut result = Vec::new();
+        if count == 0 { return Ok(result); }
+        let write_id = if self.algorithm.is_encrypted() { random_bytes()? } else { [0; 32] };
         while count != 0 {
             let best = self.free.iter().enumerate().filter(|(_, s)| s.1 >= count)
                 .min_by_key(|(_, s)| s.1).map(|(i, _)| i)
@@ -267,10 +344,10 @@ impl Allocator {
             } else {
                 let start = self.total;
                 self.total = self.total.checked_add(count).ok_or_else(|| input("Block count overflow"))?;
-                block_offset(self.total)?; // Check representability of the whole arena.
+                block_offset_for(self.total, self.algorithm)?; // Check representability of the whole arena.
                 (start, count)
             };
-            result.push(Extent { logical_start: logical, physical_start: physical, block_count: take });
+            result.push(Extent { logical_start: logical, physical_start: physical, block_count: take, write_id });
             count -= take;
             logical = logical.checked_add(take).ok_or_else(|| input("Logical block overflow"))?;
         }
@@ -306,6 +383,7 @@ fn encode_files(files: &Files) -> Vec<u8> {
             for v in [e.logical_start, e.physical_start, e.block_count] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
+            b.extend_from_slice(&e.write_id);
         }
     }
     b
@@ -337,11 +415,12 @@ fn decode_files(bytes: &[u8]) -> io::Result<Files> {
         let created_at = d.u64()?;
         let modified_at = d.u64()?;
         let n = d.u64()?;
-        if n > (d.0.len() / 24) as u64 { return Err(invalid("Invalid extent count")); }
+        if n > (d.0.len() / 56) as u64 { return Err(invalid("Invalid extent count")); }
         let mut extents = Vec::new();
         extents.try_reserve_exact(to_usize(n)?).map_err(|_| other("Cannot allocate extents"))?;
         for _ in 0..n {
-            extents.push(Extent { logical_start: d.u64()?, physical_start: d.u64()?, block_count: d.u64()? });
+            extents.push(Extent { logical_start: d.u64()?, physical_start: d.u64()?, block_count: d.u64()?,
+                write_id: d.take(32)?.try_into().unwrap() });
         }
         let f = FileMetadata { id, parent_id, name, kind, size, created_at, modified_at, extents };
         if files.insert(id, f).is_some() { return Err(invalid("Duplicate file ID")); }
@@ -352,7 +431,7 @@ fn decode_files(bytes: &[u8]) -> io::Result<Files> {
 
 // Chained pages are used ONLY for sequential metadata streams, not file data.
 // Page: type[4], payload_len[4], next[8], payload[4072], checksum[8].
-fn write_chain(disk: &Disk, pages: &[u64], magic: [u8; 4], data: &[u8]) -> io::Result<()> {
+fn write_chain(disk: &Disk, pages: &[u64], magic: [u8; 4], snapshot: WriteId, data: &[u8]) -> io::Result<()> {
     if pages.is_empty() || pages.len() as u64 != div_up(data.len() as u64, PAGE_PAYLOAD as u64) {
         return Err(invalid("Invalid page allocation"));
     }
@@ -363,11 +442,11 @@ fn write_chain(disk: &Disk, pages: &[u64], magic: [u8; 4], data: &[u8]) -> io::R
         put_u64(&mut b, 8, pages.get(i + 1).copied().unwrap_or(NONE));
         b[16..16 + chunk.len()].copy_from_slice(chunk);
         seal(&mut b);
-        disk.write_block(pages[i], &b)?;
+        disk.write_block(pages[i], RecordContext::Metadata { snapshot, kind: magic }, &b)?;
     }
     Ok(())
 }
-fn read_chain(disk: &Disk, root: u64, total: u64, magic: [u8; 4], max_len: Option<u64>)
+fn read_chain(disk: &Disk, root: u64, total: u64, magic: [u8; 4], snapshot: WriteId, max_len: Option<u64>)
     -> io::Result<(Vec<u64>, Vec<u8>)> {
     let mut pages = Vec::new();
     let mut visited = BTreeSet::new();
@@ -375,7 +454,7 @@ fn read_chain(disk: &Disk, root: u64, total: u64, magic: [u8; 4], max_len: Optio
     let mut id = root;
     while id != NONE {
         if id >= total || !visited.insert(id) { return Err(invalid("Invalid or cyclic metadata chain")); }
-        let b = disk.read_block(id)?;
+        let b = disk.read_block(id, RecordContext::Metadata { snapshot, kind: magic })?;
         if b[..4] != magic || !verify(&b) { return Err(invalid("Corrupted metadata page")); }
         let used = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
         let next = u64_at(&b, 8);
@@ -429,14 +508,14 @@ struct Snapshot { sb: SuperBlock, bitmap: Bitmap, files: Files }
 struct State { current: Snapshot, previous: Option<Bitmap>, poisoned: bool }
 struct Core { disk: Disk, state: RwLock<State> }
 fn load_snapshot(disk: &Disk, offset: u64) -> io::Result<Snapshot> {
-    let mut b = [0; BLOCK_SIZE];
-    disk.read_exact_at(offset, &mut b)?;
+    let b = disk.read_record(offset, RecordContext::Superblock)?;
     let sb = SuperBlock::from_bytes(&b)?;
-    if block_offset(sb.total_blocks)? > disk.file.metadata()?.len() { return Err(invalid("Truncated block arena")); }
-    let (map_pages, bytes) = read_chain(disk, sb.allocation_root, sb.total_blocks, BITMAP_MAGIC,
+    if disk.block_offset(sb.total_blocks)? > disk.file.metadata()?.len() { return Err(invalid("Truncated block arena")); }
+    let (map_pages, bytes) = read_chain(disk, sb.allocation_root, sb.total_blocks, BITMAP_MAGIC, sb.snapshot_id,
         Some(div_up(sb.total_blocks, 8)))?;
     let bitmap = Bitmap::from_bytes(sb.total_blocks, bytes)?;
-    let (index_pages, data) = read_chain(disk, sb.file_index_root, sb.total_blocks, INDEX_MAGIC, None)?;
+    let (index_pages, data) = read_chain(disk, sb.file_index_root, sb.total_blocks, INDEX_MAGIC, sb.snapshot_id, None)?;
+    let data = Zeroizing::new(data);
     let files = decode_files(&data)?;
     let actual = validate_and_build_bitmap(&files, sb.total_blocks, sb.next_file_id, &index_pages, &map_pages)?;
     if bitmap != actual || bitmap.free_blocks() != sb.free_blocks { return Err(invalid("Allocation bitmap mismatch")); }
@@ -449,7 +528,7 @@ fn commit(core: &Core, state: &mut State, files: Files, next_id: u64, mut alloca
     // All new data blocks have already been written. Only publish a root
     // after all new metadata and allocation pages are durable.
     let result: io::Result<Snapshot> = (|| {
-        let data = encode_files(&files);
+        let data = Zeroizing::new(encode_files(&files));
         let index_pages = allocator.pages(div_up(data.len() as u64, PAGE_PAYLOAD as u64))?;
         let mut map_pages = Vec::new();
         loop {
@@ -463,15 +542,16 @@ fn commit(core: &Core, state: &mut State, files: Files, next_id: u64, mut alloca
             block_size: BLOCK_SIZE as u32, total_blocks: allocator.total, free_blocks: bitmap.free_blocks(),
             allocation_root: map_pages[0], file_index_root: index_pages[0], next_file_id: next_id,
             generation: state.current.sb.generation.checked_add(1).ok_or_else(|| other("Generation overflow"))?,
+            snapshot_id: if core.disk.algorithm().is_encrypted() { random_bytes()? } else { [0; 32] },
         };
-        write_chain(&core.disk, &index_pages, INDEX_MAGIC, &data)?;
-        write_chain(&core.disk, &map_pages, BITMAP_MAGIC, bitmap.as_bytes())?;
+        write_chain(&core.disk, &index_pages, INDEX_MAGIC, sb.snapshot_id, &data)?;
+        write_chain(&core.disk, &map_pages, BITMAP_MAGIC, sb.snapshot_id, bitmap.as_bytes())?;
         // Never shrink: a previous generation may refer to higher blocks.
-        let end = block_offset(sb.total_blocks)?;
+        let end = core.disk.block_offset(sb.total_blocks)?;
         if core.disk.file.metadata()?.len() < end { core.disk.file.set_len(end)?; }
         core.disk.sync()?;
-        let slot = if sb.generation % 2 == 1 { SUPERBLOCK_A_OFFSET } else { SUPERBLOCK_B_OFFSET };
-        core.disk.write_all_at(slot, &sb.to_bytes())?;
+        let slot = if sb.generation % 2 == 1 { SUPERBLOCK_A_OFFSET } else { core.disk.slot_b() };
+        core.disk.write_record(slot, RecordContext::Superblock, &sb.to_bytes())?;
         core.disk.sync()?;
         Ok(Snapshot { sb, bitmap, files })
     })();
@@ -554,15 +634,21 @@ fn regular_file(files: &Files, id: u64) -> io::Result<&FileMetadata> {
     let f = files.get(&id).ok_or_else(missing)?;
     if f.kind != FileKind::File { Err(input("Entry is a directory")) } else { Ok(f) }
 }
-fn physical_block(extents: &[Extent], logical: u64) -> Option<u64> {
+fn find_extent(extents: &[Extent], logical: u64) -> Option<&Extent> {
     let p = extents.partition_point(|e| e.logical_start <= logical);
     let e = extents.get(p.checked_sub(1)?)?;
-    let delta = logical - e.logical_start;
-    (delta < e.block_count).then(|| e.physical_start + delta)
+    (logical - e.logical_start < e.block_count).then_some(e)
+}
+fn physical_block(extents: &[Extent], logical: u64) -> Option<u64> {
+    find_extent(extents, logical).map(|e| e.physical_start + (logical - e.logical_start))
+}
+fn data_context(file: u64, e: &Extent, logical: u64) -> RecordContext {
+    RecordContext::Data { allocation: e.write_id, file, logical }
 }
 fn read_logical(disk: &Disk, f: &FileMetadata, logical: u64) -> io::Result<[u8; BLOCK_SIZE]> {
-    match physical_block(&f.extents, logical) {
-        Some(physical) => disk.read_block(physical),
+    match find_extent(&f.extents, logical) {
+        Some(e) => disk.read_block(e.physical_start + (logical - e.logical_start),
+            data_context(f.id, e, logical)),
         None => Ok([0; BLOCK_SIZE]),
     }
 }
@@ -572,7 +658,7 @@ fn normalize(mut extents: Vec<Extent>) -> Vec<Extent> {
     for e in extents {
         if let Some(last) = out.last_mut() {
             if last.logical_start + last.block_count == e.logical_start &&
-               last.physical_start + last.block_count == e.physical_start {
+               last.physical_start + last.block_count == e.physical_start && last.write_id == e.write_id {
                 last.block_count += e.block_count;
                 continue;
             }
@@ -591,7 +677,7 @@ fn replace_range(old: &[Extent], start: u64, end: u64, new: Vec<Extent>) -> Vec<
         }
         if e_end > end {
             out.push(Extent { logical_start: end, physical_start: e.physical_start + end - e.logical_start,
-                block_count: e_end - end });
+                block_count: e_end - end, ..e });
         }
     }
     normalize(out)
@@ -609,12 +695,33 @@ fn read_data(disk: &Disk, f: &FileMetadata, offset: u64, buf: &mut [u8]) -> io::
         if let Some(e) = containing {
             let delta = logical - e.logical_start;
             let available = (e.block_count - delta).saturating_mul(B).saturating_sub(within);
-            let n = available.min((count - done) as u64) as usize;
-            let physical = block_offset(e.physical_start + delta)?
-                .checked_add(within).ok_or_else(|| input("Offset overflow"))?;
-            // One positional read for the entire contiguous requested span.
-            disk.read_exact_at(physical, &mut buf[done..done + n])?;
-            done += n;
+            // Plaintext mode can read the requested contiguous span directly.
+            if !disk.algorithm().is_encrypted() {
+                let n = available.min((count - done) as u64) as usize;
+                let physical = disk.block_offset(e.physical_start + delta)?
+                    .checked_add(within).ok_or_else(|| input("Offset overflow"))?;
+                disk.read_exact_at(physical, &mut buf[done..done + n])?;
+                done += n;
+                continue;
+            }
+            // Authenticate every encrypted block before copying plaintext.
+            let useful = available.min((count - done) as u64).min(256 * B - within);
+            let blocks = div_up(within + useful, B);
+            let start_physical = e.physical_start + delta;
+            let start_offset = disk.block_offset(start_physical)?;
+            let mut records = zero_buffer(blocks as usize * disk.record_size())?;
+            disk.read_exact_at(start_offset, &mut records)?;
+            let mut remaining = useful as usize;
+            for (i, record) in records.chunks_exact(disk.record_size()).enumerate() {
+                let offset = disk.block_offset(start_physical + i as u64)?;
+                let block = Zeroizing::new(disk.crypto.decrypt(offset,
+                    data_context(f.id, e, logical + i as u64), record)?);
+                let start = if i == 0 { within as usize } else { 0 };
+                let take = (BLOCK_SIZE - start).min(remaining);
+                buf[done..done + take].copy_from_slice(&block[start..start + take]);
+                done += take;
+                remaining -= take;
+            }
         } else {
             let next = f.extents.get(i).map(|e| e.logical_start.saturating_mul(B)).unwrap_or(f.size);
             let n = next.saturating_sub(pos).min((count - done) as u64) as usize;
@@ -642,7 +749,9 @@ fn write_data(disk: &Disk, f: &mut FileMetadata, allocator: &mut Allocator, offs
                 let blocks = (e.block_count - i).min((end - base) / B);
                 let src = (base - offset) as usize;
                 let count = (blocks * B) as usize;
-                disk.write_all_at(block_offset(e.physical_start + i)?, &bytes[src..src + count])?;
+                let span = Extent { physical_start: e.physical_start + i, logical_start: logical,
+                    block_count: blocks, ..*e };
+                disk.write_extent(f.id, &span, &bytes[src..src + count])?;
                 i += blocks;
             } else {
                 // Only unaligned boundary blocks need a read/modify/write.
@@ -651,9 +760,9 @@ fn write_data(disk: &Disk, f: &mut FileMetadata, allocator: &mut Allocator, offs
                 let in_block = (start - base) as usize;
                 let src = (start - offset) as usize;
                 let count = (stop - start) as usize;
-                let mut block = read_logical(disk, f, logical)?;
+                let mut block = Zeroizing::new(read_logical(disk, f, logical)?);
                 block[in_block..in_block + count].copy_from_slice(&bytes[src..src + count]);
-                disk.write_block(e.physical_start + i, &block)?;
+                disk.write_block(e.physical_start + i, data_context(f.id, e, logical), &block)?;
                 i += 1;
             }
         }
@@ -697,7 +806,7 @@ fn write_at_blocking(core: &Core, target: &FileTarget, offset: Option<u64>, byte
     let offset = offset.unwrap_or(original.size);
     let mut files = state.current.files.clone();
     let f = files.get_mut(&id).ok_or_else(missing)?;
-    let mut allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+    let mut allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
     write_data(&core.disk, f, &mut allocator, offset, bytes)?;
     let next_id = state.current.sb.next_file_id;
     commit(core, &mut state, files, next_id, allocator)?;
@@ -760,10 +869,10 @@ fn replace_from_reader(core: &Core, path: &str, reader: &mut impl Read)
             (id, now())
         }
     };
-    let mut allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+    let mut allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
     let mut extents = Vec::new();
     let mut size = 0u64;
-    let mut buffer = zero_buffer(STREAM_BUFFER_SIZE)?;
+    let mut buffer = Zeroizing::new(zero_buffer(STREAM_BUFFER_SIZE)?);
     loop {
         let n = fill_chunk(reader, &mut buffer)?;
         if n == 0 { break; }
@@ -776,7 +885,7 @@ fn replace_from_reader(core: &Core, path: &str, reader: &mut impl Read)
         let mut at = 0;
         for e in &allocated {
             let len = (e.block_count * B) as usize;
-            core.disk.write_all_at(block_offset(e.physical_start)?, &buffer[at..at + len])?;
+            core.disk.write_extent(id, e, &buffer[at..at + len])?;
             at += len;
         }
         extents.extend(allocated);
@@ -793,7 +902,7 @@ fn replace_from_reader(core: &Core, path: &str, reader: &mut impl Read)
 // Copy from a stable snapshot without ever materializing the entire file.
 // The sink MUST NOT re-enter this same open container during the call.
 fn copy_to_writer(disk: &Disk, file: &FileMetadata, writer: &mut impl Write) -> io::Result<u64> {
-    let mut buffer = zero_buffer(STREAM_BUFFER_SIZE)?;
+    let mut buffer = Zeroizing::new(zero_buffer(STREAM_BUFFER_SIZE)?);
     let mut offset = 0;
     while offset < file.size {
         let n = read_data(disk, file, offset, &mut buffer)?;
@@ -810,8 +919,8 @@ fn seek_relative(base: u64, delta: i64) -> io::Result<u64> {
     u64::try_from(next).map_err(|_| input("Seek position outside u64 range"))
 }
 
-// All clones share the same open container and locks. Open a container only
-// once; independently opened handles/processes are not coordinated.
+// All clones share this open container. An exclusive OS file lock prevents
+// cooperating UVFS processes from independently writing the same container.
 #[derive(Clone)]
 pub struct FileSystem {
     header: Header,
@@ -819,54 +928,76 @@ pub struct FileSystem {
 }
 impl FileSystem {
     /// Creates a new on-disk container. Never truncates an existing file.
-    pub fn create(path: impl AsRef<Path>, title: &str) -> io::Result<Self> {
-        let header = Header::create(title);
+    /// Use None as the password only for EncryptionAlgorithm::None, which
+    /// stores all file contents and metadata as plaintext.
+    pub fn create(path: impl AsRef<Path>, title: &str, password: Option<&str>,
+        algorithm: EncryptionAlgorithm) -> io::Result<Self> {
+        let header = Header::create(title, algorithm)?;
         let header_bytes = header.to_bytes()?;
-        let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        let disk = Disk::new(file);
-        disk.write_all_at(0, &header_bytes)?;
-        disk.file.set_len(DATA_OFFSET)?;
+        let crypto = Crypto::derive(&header, password.map(str::as_bytes))?;
+        let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        file.write_all(&header_bytes)?;
+        let disk = Disk::new(file, crypto);
+        disk.file.set_len(disk.data_offset())?;
         let core = Arc::new(Core { disk, state: RwLock::new(State {
             current: Snapshot { sb: SuperBlock::empty(), bitmap: Bitmap::new(0)?, files: Files::new() },
             previous: None, poisoned: false,
         }) });
         {
             let mut state = core.state.write().map_err(|_| other("Filesystem lock poisoned"))?;
-            let allocator = Allocator::new(&state.current.bitmap, None);
+            let allocator = Allocator::new(&state.current.bitmap, None, core.disk.algorithm());
             commit(&core, &mut state, Files::new(), 1, allocator)?;
         }
         Ok(Self { header, core })
     }
     /// Opens both superblocks, verifies metadata, and chooses the newest valid snapshot.
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let disk = Disk::new(OpenOptions::new().read(true).write(true).open(path)?);
+    /// None is required for plaintext; a nonempty Some(password) for AES-GCM.
+    pub fn open(path: impl AsRef<Path>, password: Option<&str>) -> io::Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
         let mut bytes = [0; HEADER_SIZE];
-        disk.read_exact_at(0, &mut bytes)?;
+        file.read_exact(&mut bytes)?;
         let header = Header::from_bytes(&bytes)?;
+        let crypto = Crypto::derive(&header, password.map(str::as_bytes))?;
+        let disk = Disk::new(file, crypto);
         let a = load_snapshot(&disk, SUPERBLOCK_A_OFFSET).ok()
             .filter(|s| s.sb.generation % 2 == 1);
-        let b = load_snapshot(&disk, SUPERBLOCK_B_OFFSET).ok()
+        let b = load_snapshot(&disk, disk.slot_b()).ok()
             .filter(|s| s.sb.generation % 2 == 0);
         let (current, previous) = match (a, b) {
             (Some(a), Some(b)) if a.sb.generation > b.sb.generation => (a, Some(b.bitmap)),
             (Some(a), Some(b)) => (b, Some(a.bitmap)),
             (Some(s), None) | (None, Some(s)) => (s, None),
-            (None, None) => return Err(invalid("Neither superblock contains a valid snapshot")),
+            (None, None) => {
+                let message = if header.algorithm.is_encrypted() {
+                    "Cannot authenticate either snapshot: wrong password or damaged container"
+                } else { "Neither plaintext snapshot is valid" };
+                return Err(invalid(message));
+            },
         };
         let core = Arc::new(Core { disk, state: RwLock::new(State { current, previous, poisoned: false }) });
         Ok(Self { header, core })
     }
     /// Nonblocking-to-caller constructors for use with an async executor.
-    pub async fn create_async(path: impl AsRef<Path>, title: &str) -> io::Result<Self> {
+    pub async fn create_async(path: impl AsRef<Path>, title: &str, password: Option<&str>,
+        algorithm: EncryptionAlgorithm) -> io::Result<Self> {
         let path = path.as_ref().to_owned();
         let title = title.to_owned();
-        worker::run(move || Self::create(path, &title)).await
+        let password = password.map(|p| Zeroizing::new(p.to_owned()));
+        worker::run(move || Self::create(path, &title, password.as_ref().map(|p| p.as_str()), algorithm)).await
     }
-    pub async fn open_async(path: impl AsRef<Path>) -> io::Result<Self> {
+    pub async fn open_async(path: impl AsRef<Path>, password: Option<&str>) -> io::Result<Self> {
         let path = path.as_ref().to_owned();
-        worker::run(move || Self::open(path)).await
+        let password = password.map(|p| Zeroizing::new(p.to_owned()));
+        worker::run(move || Self::open(path, password.as_ref().map(|p| p.as_str()))).await
     }
     pub fn header(&self) -> &Header { &self.header }
+    pub fn algorithm(&self) -> EncryptionAlgorithm { self.header.algorithm }
+    pub fn physical_block_size(&self) -> usize { self.algorithm().record_size() }
+    pub fn block_offset(&self, block: u64) -> io::Result<u64> {
+        self.core.disk.block_offset(block)
+    }
 
     pub async fn superblock(&self) -> io::Result<SuperBlock> {
         let core = Arc::clone(&self.core);
@@ -890,7 +1021,7 @@ impl FileSystem {
         worker::run(move || {
             let state = core.state.read().map_err(|_| other("Filesystem lock poisoned"))?;
             ensure_ready(&state)?;
-            let alloc = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+            let alloc = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
             Ok(alloc.free.iter().map(|r| r.1).sum())
         }).await
     }
@@ -941,7 +1072,7 @@ impl FileSystem {
             let mut files = state.current.files.clone();
             files.insert(id, FileMetadata { id, parent_id, name, kind, size: 0,
                 created_at: ts, modified_at: ts, extents: Vec::new() });
-            let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+            let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
             commit(&core, &mut state, files, next_id, allocator)?;
             Ok(id)
         }).await
@@ -1013,7 +1144,7 @@ impl FileSystem {
                 }
             }
             if changed {
-                let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+                let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
                 commit(&core, &mut state, files, next_id, allocator)?;
             }
             Ok(parent)
@@ -1062,10 +1193,10 @@ impl FileSystem {
     pub async fn write_file(&self, path: &str, bytes: &[u8]) -> io::Result<usize> {
         let path = path.to_owned();
         let core = Arc::clone(&self.core);
-        let bytes = copy_buffer(bytes)?;
+        let bytes = Zeroizing::new(copy_buffer(bytes)?);
         let len = bytes.len();
         worker::run(move || {
-            let mut source = io::Cursor::new(bytes);
+            let mut source = io::Cursor::new(bytes.as_slice());
             replace_from_reader(&core, &path, &mut source)?;
             Ok(len)
         }).await
@@ -1152,7 +1283,7 @@ impl FileSystem {
 
     /// Random-access read. Returns 0 at EOF. Sparse regions read as zeroes.
     pub async fn read_at(&self, target: impl Into<FileTarget>, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let result = self.read_range(target, offset, buf.len()).await?;
+        let result = Zeroizing::new(self.read_range(target, offset, buf.len()).await?);
         buf[..result.len()].copy_from_slice(&result);
         Ok(result.len())
     }
@@ -1167,7 +1298,7 @@ impl FileSystem {
     }
     async fn write_inner(&self, target: FileTarget, offset: Option<u64>, bytes: &[u8]) -> io::Result<usize> {
         let core = Arc::clone(&self.core);
-        let bytes = copy_buffer(bytes)?;
+        let bytes = Zeroizing::new(copy_buffer(bytes)?);
         worker::run(move || write_at_blocking(&core, &target, offset, &bytes)).await
     }
     /// Truncates or extends a file. Extended ranges are sparse zeroes.
@@ -1180,7 +1311,7 @@ impl FileSystem {
             let id = target.resolve(&state.current.files)?;
             let original = regular_file(&state.current.files, id)?;
             if size == original.size { return Ok(()); }
-            let mut allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+            let mut allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
             let mut files = state.current.files.clone();
             let f = files.get_mut(&id).ok_or_else(missing)?;
             if size < f.size {
@@ -1188,10 +1319,10 @@ impl FileSystem {
                 if size % B != 0 {
                     let logical = size / B;
                     if physical_block(&f.extents, logical).is_some() {
-                        let mut block = read_logical(&core.disk, f, logical)?;
+                        let mut block = Zeroizing::new(read_logical(&core.disk, f, logical)?);
                         block[(size % B) as usize..].fill(0);
                         let e = allocator.allocate(1, logical)?;
-                        core.disk.write_block(e[0].physical_start, &block)?;
+                        core.disk.write_block(e[0].physical_start, data_context(f.id, &e[0], logical), &block)?;
                         f.extents = replace_range(&f.extents, logical, logical + 1, e);
                     }
                 }
@@ -1217,7 +1348,7 @@ impl FileSystem {
             }
             let mut files = state.current.files.clone();
             files.remove(&id);
-            let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+            let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
             let next_id = state.current.sb.next_file_id;
             commit(&core, &mut state, files, next_id, allocator)
         }).await
@@ -1239,7 +1370,7 @@ impl FileSystem {
             let f = files.get_mut(&id).ok_or_else(missing)?;
             f.name = name;
             f.modified_at = now();
-            let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+            let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
             let next_id = state.current.sb.next_file_id;
             commit(&core, &mut state, files, next_id, allocator)
         }).await
@@ -1259,10 +1390,11 @@ impl FileSystem {
             ensure_ready(&state)?;
             let (parent_id, name) = parent_and_name(&state.current.files, &destination)?;
             if child(&state.current.files, parent_id, &name).is_some() { return Err(exists()); }
-            let mut allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+            let mut allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
             let extents = allocator.allocate(div_up(size, B), 0)?;
             let mut remaining = size;
-            let mut buffer = vec![0u8; 1024 * 1024];
+            let id = state.current.sb.next_file_id;
+            let mut buffer = Zeroizing::new(zero_buffer(STREAM_BUFFER_SIZE)?);
             for e in &extents {
                 let mut blocks = e.block_count;
                 let mut physical = e.physical_start;
@@ -1272,14 +1404,16 @@ impl FileSystem {
                     let useful = remaining.min(nbytes as u64) as usize;
                     source.read_exact(&mut buffer[..useful])?;
                     buffer[useful..nbytes].fill(0);
-                    core.disk.write_all_at(block_offset(physical)?, &buffer[..nbytes])?;
+                    let span = Extent { physical_start: physical,
+                        logical_start: e.logical_start + (physical - e.physical_start),
+                        block_count: nblocks, ..*e };
+                    core.disk.write_extent(id, &span, &buffer[..nbytes])?;
                     remaining -= useful as u64;
                     physical += nblocks;
                     blocks -= nblocks;
                 }
             }
             if source.metadata()?.len() != size { return Err(input("Source size changed during import")); }
-            let id = state.current.sb.next_file_id;
             let next_id = id.checked_add(1).ok_or_else(|| other("File ID overflow"))?;
             let ts = now();
             let mut files = state.current.files.clone();
@@ -1314,7 +1448,7 @@ impl FileSystem {
             ensure_ready(&state)?;
             let files = state.current.files.clone();
             let next_id = state.current.sb.next_file_id;
-            let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+            let allocator = Allocator::new(&state.current.bitmap, state.previous.as_ref(), core.disk.algorithm());
             commit(&core, &mut state, files, next_id, allocator)
         }).await
     }
@@ -1456,7 +1590,7 @@ mod unit_tests {
         assert_eq!(b.is_used(2), Some(false));
         assert_eq!(b.free_blocks(), 23);
         assert!(b.claim(1, 2).is_err());
-        let mut alloc = Allocator::new(&b, None);
+        let mut alloc = Allocator::new(&b, None, EncryptionAlgorithm::Aes256Gcm);
         let e = alloc.allocate(2, 0).unwrap();
         assert_eq!(e[0].physical_start, 18);
         let e = alloc.allocate(6, 0).unwrap();
@@ -1464,9 +1598,9 @@ mod unit_tests {
     }
     #[test]
     fn extent_split() {
-        let old = [Extent { logical_start: 0, physical_start: 10, block_count: 5 }];
+        let old = [Extent { logical_start: 0, physical_start: 10, block_count: 5, write_id: [1; 32] }];
         let result = replace_range(&old, 2, 3, vec![Extent {
-            logical_start: 2, physical_start: 25, block_count: 1 }]);
+            logical_start: 2, physical_start: 25, block_count: 1, write_id: [2; 32] }]);
         assert_eq!(physical_block(&result, 1), Some(11));
         assert_eq!(physical_block(&result, 2), Some(25));
         assert_eq!(physical_block(&result, 3), Some(13));
@@ -1475,27 +1609,27 @@ mod unit_tests {
     fn bitmap_expands_past_one_page() {
         let path = std::env::temp_dir().join(format!("uvfs-map-{}-{}.uv",
             std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-        let fs = FileSystem::create(&path, "map test").unwrap();
+        let fs = FileSystem::create(&path, "map test", Some("map test password"), EncryptionAlgorithm::Aes256Gcm).unwrap();
         {
             let mut state = fs.core.state.write().unwrap();
-            let mut alloc = Allocator::new(&state.current.bitmap, state.previous.as_ref());
+            let mut alloc = Allocator::new(&state.current.bitmap, state.previous.as_ref(), fs.core.disk.algorithm());
             // Model a large arena with a sparse host file.
             alloc.total = (PAGE_PAYLOAD as u64) * 8 + 1;
             let files = state.current.files.clone();
             let next_id = state.current.sb.next_file_id;
             commit(&fs.core, &mut state, files, next_id, alloc).unwrap();
             let (pages, bytes) = read_chain(&fs.core.disk, state.current.sb.allocation_root,
-                state.current.sb.total_blocks, BITMAP_MAGIC, None).unwrap();
+                state.current.sb.total_blocks, BITMAP_MAGIC, state.current.sb.snapshot_id, None).unwrap();
             assert!(pages.len() >= 2);
             assert_eq!(bytes, state.current.bitmap.bytes);
         }
         drop(fs);
-        FileSystem::open(&path).unwrap();
+        FileSystem::open(&path, Some("map test password")).unwrap();
         std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn header_round_trip() {
-        let header = Header::create("UV library");
+        let header = Header::create("UV library", EncryptionAlgorithm::Aes256Gcm).unwrap();
         assert_eq!(Header::from_bytes(&header.to_bytes().unwrap()).unwrap(), header);
     }
 }
