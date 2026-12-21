@@ -1,0 +1,13 @@
+[package]
+name = "uv-format"
+version = "0.1.0"
+edition = "2024"
+authors = ["DrBrad <brad@bradeagle.com>"]
+description = "Rust UV FileSystem"
+license = "MIT"
+repository = "https://github.com/DrBrad/uv-filesystem"
+readme = "README.md"
+keywords = ["filesystem"]
+categories = ["filesystem"]
+
+[dependencies]
