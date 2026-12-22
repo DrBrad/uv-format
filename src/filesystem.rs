@@ -166,7 +166,7 @@ impl Disk {
                 let i = first + i as u64;
                 let offset = self.block_offset(e.physical_start + i)?;
                 let record = self.crypto.encrypt(offset,
-                    data_context(file, e, e.logical_start + i), chunk.try_into().unwrap())?;
+                                                 data_context(file, e, e.logical_start + i), chunk.try_into().unwrap())?;
                 records.extend_from_slice(&record);
             }
             self.write_all_at(self.block_offset(e.physical_start + first)?, &records)?;
@@ -214,8 +214,8 @@ impl SuperBlock {
             next_file_id: u64_at(b, 40), generation: u64_at(b, 48),
             snapshot_id: b[56..88].try_into().unwrap() };
         if sb.block_size != BLOCK_SIZE as u32 || sb.generation == 0 ||
-           sb.free_blocks > sb.total_blocks || sb.next_file_id == 0 ||
-           sb.allocation_root >= sb.total_blocks || sb.file_index_root >= sb.total_blocks {
+            sb.free_blocks > sb.total_blocks || sb.next_file_id == 0 ||
+            sb.allocation_root >= sb.total_blocks || sb.file_index_root >= sb.total_blocks {
             return Err(invalid("Invalid superblock fields"));
         }
         Ok(sb)
@@ -447,7 +447,7 @@ fn write_chain(disk: &Disk, pages: &[u64], magic: [u8; 4], snapshot: WriteId, da
     Ok(())
 }
 fn read_chain(disk: &Disk, root: u64, total: u64, magic: [u8; 4], snapshot: WriteId, max_len: Option<u64>)
-    -> io::Result<(Vec<u64>, Vec<u8>)> {
+              -> io::Result<(Vec<u64>, Vec<u8>)> {
     let mut pages = Vec::new();
     let mut visited = BTreeSet::new();
     let mut data = Vec::new();
@@ -476,7 +476,7 @@ fn read_chain(disk: &Disk, root: u64, total: u64, magic: [u8; 4], snapshot: Writ
 }
 
 fn validate_and_build_bitmap(files: &Files, total: u64, next_id: u64, index: &[u64], maps: &[u64])
-    -> io::Result<Bitmap> {
+                             -> io::Result<Bitmap> {
     let mut bitmap = Bitmap::new(total)?;
     for id in index.iter().chain(maps) { bitmap.claim(*id, 1)?; }
     let mut names = BTreeSet::new();
@@ -512,7 +512,7 @@ fn load_snapshot(disk: &Disk, offset: u64) -> io::Result<Snapshot> {
     let sb = SuperBlock::from_bytes(&b)?;
     if disk.block_offset(sb.total_blocks)? > disk.file.metadata()?.len() { return Err(invalid("Truncated block arena")); }
     let (map_pages, bytes) = read_chain(disk, sb.allocation_root, sb.total_blocks, BITMAP_MAGIC, sb.snapshot_id,
-        Some(div_up(sb.total_blocks, 8)))?;
+                                        Some(div_up(sb.total_blocks, 8)))?;
     let bitmap = Bitmap::from_bytes(sb.total_blocks, bytes)?;
     let (index_pages, data) = read_chain(disk, sb.file_index_root, sb.total_blocks, INDEX_MAGIC, sb.snapshot_id, None)?;
     let data = Zeroizing::new(data);
@@ -648,7 +648,7 @@ fn data_context(file: u64, e: &Extent, logical: u64) -> RecordContext {
 fn read_logical(disk: &Disk, f: &FileMetadata, logical: u64) -> io::Result<[u8; BLOCK_SIZE]> {
     match find_extent(&f.extents, logical) {
         Some(e) => disk.read_block(e.physical_start + (logical - e.logical_start),
-            data_context(f.id, e, logical)),
+                                   data_context(f.id, e, logical)),
         None => Ok([0; BLOCK_SIZE]),
     }
 }
@@ -658,7 +658,7 @@ fn normalize(mut extents: Vec<Extent>) -> Vec<Extent> {
     for e in extents {
         if let Some(last) = out.last_mut() {
             if last.logical_start + last.block_count == e.logical_start &&
-               last.physical_start + last.block_count == e.physical_start && last.write_id == e.write_id {
+                last.physical_start + last.block_count == e.physical_start && last.write_id == e.write_id {
                 last.block_count += e.block_count;
                 continue;
             }
@@ -715,7 +715,7 @@ fn read_data(disk: &Disk, f: &FileMetadata, offset: u64, buf: &mut [u8]) -> io::
             for (i, record) in records.chunks_exact(disk.record_size()).enumerate() {
                 let offset = disk.block_offset(start_physical + i as u64)?;
                 let block = Zeroizing::new(disk.crypto.decrypt(offset,
-                    data_context(f.id, e, logical + i as u64), record)?);
+                                                               data_context(f.id, e, logical + i as u64), record)?);
                 let start = if i == 0 { within as usize } else { 0 };
                 let take = (BLOCK_SIZE - start).min(remaining);
                 buf[done..done + take].copy_from_slice(&block[start..start + take]);
@@ -733,7 +733,7 @@ fn read_data(disk: &Disk, f: &FileMetadata, offset: u64, buf: &mut [u8]) -> io::
     Ok(count)
 }
 fn write_data(disk: &Disk, f: &mut FileMetadata, allocator: &mut Allocator, offset: u64, bytes: &[u8])
-    -> io::Result<()> {
+              -> io::Result<()> {
     if bytes.is_empty() { return Ok(()); }
     let end = offset.checked_add(bytes.len() as u64).ok_or_else(|| input("File size overflow"))?;
     let first = offset / B;
@@ -855,7 +855,7 @@ fn fill_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
 // source fails before commit, the prior file is unchanged. The caller's
 // reader MUST NOT re-enter this same open container while its lock is held.
 fn replace_from_reader(core: &Core, path: &str, reader: &mut impl Read)
-    -> io::Result<(u64, u64)>
+                       -> io::Result<(u64, u64)>
 {
     let mut state = core.state.write().map_err(|_| other("Filesystem lock poisoned"))?;
     ensure_ready(&state)?;
@@ -927,11 +927,28 @@ pub struct FileSystem {
     core: Arc<Core>,
 }
 impl FileSystem {
+    /// Reads only the public, unencrypted container header.
+    ///
+    /// This does not require a password, derive a key, decrypt any blocks,
+    /// or open the filesystem for writing. The returned header is unverified
+    /// until an encrypted container is successfully opened.
+    ///
+    /// Invalid headers, unsupported versions/algorithms and I/O errors
+    /// are returned to the caller.
+    pub fn read_metadata(path: impl AsRef<Path>) -> io::Result<Header> {
+        Header::read(path)
+    }
+
+    /// Nonblocking-to-caller equivalent, using the existing I/O worker pool.
+    pub async fn read_metadata_async(path: impl AsRef<Path>) -> io::Result<Header> {
+        Header::read_async(path).await
+    }
+
     /// Creates a new on-disk container. Never truncates an existing file.
     /// Use None as the password only for EncryptionAlgorithm::None, which
     /// stores all file contents and metadata as plaintext.
     pub fn create(path: impl AsRef<Path>, title: &str, password: Option<&str>,
-        algorithm: EncryptionAlgorithm) -> io::Result<Self> {
+                  algorithm: EncryptionAlgorithm) -> io::Result<Self> {
         let header = Header::create(title, algorithm)?;
         let header_bytes = header.to_bytes()?;
         let crypto = Crypto::derive(&header, password.map(str::as_bytes))?;
@@ -981,7 +998,7 @@ impl FileSystem {
     }
     /// Nonblocking-to-caller constructors for use with an async executor.
     pub async fn create_async(path: impl AsRef<Path>, title: &str, password: Option<&str>,
-        algorithm: EncryptionAlgorithm) -> io::Result<Self> {
+                              algorithm: EncryptionAlgorithm) -> io::Result<Self> {
         let path = path.as_ref().to_owned();
         let title = title.to_owned();
         let password = password.map(|p| Zeroizing::new(p.to_owned()));
@@ -1608,7 +1625,7 @@ mod unit_tests {
     #[test]
     fn bitmap_expands_past_one_page() {
         let path = std::env::temp_dir().join(format!("uvfs-map-{}-{}.uv",
-            std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+                                                     std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let fs = FileSystem::create(&path, "map test", Some("map test password"), EncryptionAlgorithm::Aes256Gcm).unwrap();
         {
             let mut state = fs.core.state.write().unwrap();
@@ -1619,7 +1636,7 @@ mod unit_tests {
             let next_id = state.current.sb.next_file_id;
             commit(&fs.core, &mut state, files, next_id, alloc).unwrap();
             let (pages, bytes) = read_chain(&fs.core.disk, state.current.sb.allocation_root,
-                state.current.sb.total_blocks, BITMAP_MAGIC, state.current.sb.snapshot_id, None).unwrap();
+                                            state.current.sb.total_blocks, BITMAP_MAGIC, state.current.sb.snapshot_id, None).unwrap();
             assert!(pages.len() >= 2);
             assert_eq!(bytes, state.current.bitmap.bytes);
         }
@@ -1627,6 +1644,40 @@ mod unit_tests {
         FileSystem::open(&path, Some("map test password")).unwrap();
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn read_public_metadata_without_unlocking() -> io::Result<()> {
+        for algorithm in [EncryptionAlgorithm::None, EncryptionAlgorithm::Aes256Gcm] {
+            let path = std::env::temp_dir().join(format!("uvfs-header-{}-{}-{}.uv",
+                                                         std::process::id(),
+                                                         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+                                                         algorithm as u8));
+            let expected = Header::create("UV library — public title", algorithm)?;
+            // Only write the header. There are no superblocks or data to
+            // decrypt, and no password has been used to create this file.
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+            file.write_all(&expected.to_bytes()?)?;
+            drop(file);
+            let result = FileSystem::read_metadata(&path);
+            std::fs::remove_file(&path)?;
+            assert_eq!(result?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_metadata_rejects_invalid_header() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("uvfs-invalid-header-{}-{}.uv",
+                                                     std::process::id(),
+                                                     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        file.write_all(&[0u8; HEADER_SIZE])?;
+        drop(file);
+        let result = FileSystem::read_metadata(&path);
+        std::fs::remove_file(&path)?;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        Ok(())
+    }
+
     #[test]
     fn header_round_trip() {
         let header = Header::create("UV library", EncryptionAlgorithm::Aes256Gcm).unwrap();
