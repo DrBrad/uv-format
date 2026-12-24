@@ -968,6 +968,11 @@ impl FileSystem {
         }
         Ok(Self { header, core })
     }
+
+    pub fn create_unencrypted(path: impl AsRef<Path>, title: &str) -> io::Result<Self> {
+        Self::create(path, title, None, EncryptionAlgorithm::None)
+    }
+
     /// Opens both superblocks, verifies metadata, and chooses the newest valid snapshot.
     /// None is required for plaintext; a nonempty Some(password) for AES-GCM.
     pub fn open(path: impl AsRef<Path>, password: Option<&str>) -> io::Result<Self> {
