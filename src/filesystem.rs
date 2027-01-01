@@ -1112,18 +1112,6 @@ impl FileSystem {
         Ok(self.kind_at(path).await?.is_some())
     }
 
-    pub async fn file_exists(&self, path: &str) -> io::Result<bool> {
-        Ok(self.kind_at(path).await? == Some(FileKind::File))
-    }
-
-    pub async fn directory_exists(&self, path: &str) -> io::Result<bool> {
-        Ok(self.kind_at(path).await? == Some(FileKind::Directory))
-    }
-
-    pub async fn dir_exists(&self, path: &str) -> io::Result<bool> {
-        self.directory_exists(path).await
-    }
-
     async fn kind_at(&self, path: &str) -> io::Result<Option<FileKind>> {
         let path = path.to_owned();
         let core = Arc::clone(&self.core);
